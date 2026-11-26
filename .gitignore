@@ -30,10 +30,13 @@ proguard/
 
 # Directories #
 /build/
+/app/build/
+/.gradle/
 /bin/
 target/
 # Package Files #
 *.jar
+!gradle/wrapper/gradle-wrapper.jar
 *.war
 *.ear
 *.db
@@ -64,3 +67,6 @@ local.properties
 .cproject
 # PDT-specific
 .buildpath
+publish.sh
+*.jks
+*.keystore 
