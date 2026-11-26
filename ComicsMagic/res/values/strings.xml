@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
 
-    <string name="app_name">Comic Magic Reader</string>
+    <string name="app_name">Comics Magic Reader</string>
     <string name="action_settings">Settings</string>
     <string name="fit_width">Fit width</string>
     <string name="fit_height">Fit height</string>
@@ -13,5 +13,18 @@
     <string name="show_coach">How this works?</string>
     <string name="show_front_pages">Show front pages</string>
     <string name="dont_show_front_pages">Don\'t show front pages</string>    
+    <string name="choose_comics_folder">Choose comics folder</string>
+    <string name="choose_folder_hint">Choose a base folder. Comics Magic Reader can browse only inside that folder and its subfolders.</string>
+    <string name="folder_access_lost">Folder access is unavailable. Choose your comics folder again.</string>
+    <string name="no_comics_folder">No comics folder selected.</string>
+    <string name="folder_read_error">Could not read this folder. Check its access and try again.</string>
+    <string name="delete_item_title">Delete</string>
+    <string name="delete_item_message">Do you want to delete %1$s?</string>
+    <string name="delete_item_success">%1$s has been deleted</string>
+    <string name="delete_item_failed">Could not delete %1$s</string>
+    <string name="loading_comic">Loading comic</string>
+    <string name="loading_comics">Loading comics</string>
+    <string name="deleting_comic">Deleting item</string>
+    <string name="no_comic_pages">No readable pages were found in this comic.</string>
     
 </resources>

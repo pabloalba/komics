@@ -22,15 +22,22 @@ import com.github.junrar.rarfile.FileHeader;
 public class RarExtractor {
 
 	public static File getFirstImageFile(File file, Context context) {
+		String key = Utils.md5(file.getAbsolutePath() + ":"
+				+ file.lastModified() + ":" + file.length());
+		return getFirstImageFile(file, context, key);
+	}
+
+	public static File getFirstImageFile(File file, Context context,
+			String thumbnailKey) {
 		File outputFile = null;
 		try {
 			File outputDir = context.getCacheDir(); // temp dir
 			File thumbnailDir = new File(outputDir.getAbsolutePath()
 					+ File.separator + "thumbnail");
-			thumbnailDir.mkdir();
+			thumbnailDir.mkdirs();
 
-			outputFile = new File(thumbnailDir + File.separator
-					+ file.getName() + ".jpg");
+			outputFile = new File(thumbnailDir,
+					thumbnailKey + ".jpg");
 			File outputFileTmp = new File(thumbnailDir + File.separator
 					+ file.getName() + ".tmp");
 			if (!outputFile.exists()) {

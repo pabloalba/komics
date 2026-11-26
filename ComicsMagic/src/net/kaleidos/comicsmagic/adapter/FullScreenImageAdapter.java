@@ -1,9 +1,10 @@
 package net.kaleidos.comicsmagic.adapter;
 
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 import net.kaleidos.comicsmagic.R;
 import net.kaleidos.comicsmagic.components.TouchImageView;
@@ -13,8 +14,10 @@ import android.app.Activity;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Color;
-import android.support.v4.view.PagerAdapter;
-import android.support.v4.view.ViewPager;
+import android.os.Handler;
+import android.os.Looper;
+import androidx.viewpager.widget.PagerAdapter;
+import androidx.viewpager.widget.ViewPager;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.View.OnTouchListener;
@@ -29,6 +32,10 @@ public class FullScreenImageAdapter extends PagerAdapter {
 	private TouchImageView imgDisplay;
 	private int fitStyle = AppConstant.FIT_WIDTH;
 	private final OnTouchListener onTouchListener;
+	private final ExecutorService imageExecutor = Executors
+			.newFixedThreadPool(2);
+	private final Handler mainHandler = new Handler(Looper.getMainLooper());
+	private volatile boolean closed;
 	String currentComic;
 	Utils utils;
 
@@ -81,29 +88,66 @@ public class FullScreenImageAdapter extends PagerAdapter {
 		imgDisplay.setTag("imgDisplay" + position);
 		imgDisplay.setCurrentImagePath("");
 
-		try {
-
-			String fileName = _imagePaths.get(position);
-			InputStream in;
-			File f = new File(fileName);
-
-			if (!f.exists()) {
-				utils.decompressImageFile(currentComic, fileName, null);
-				f = new File(fileName);
-			}
-			in = new FileInputStream(f);
-
-			Bitmap bitmap = Utils.readBitmapFromStream(in);
-			in.close();
-			imgDisplay.setImageBitmap(bitmap);
-			imgDisplay.setCurrentImagePath(fileName);
-		} catch (Exception e) {
-			// Do not show image
-		}
+		final String fileName = _imagePaths.get(position);
+		imgDisplay.setCurrentImagePath(fileName);
+		loadImage(fileName, imgDisplay);
 
 		((ViewPager) container).addView(viewLayout);
 
 		return viewLayout;
+	}
+
+	private void loadImage(final String fileName,
+			final TouchImageView imageView) {
+		if (closed) {
+			return;
+		}
+		final int requestedWidth = Math.max(1,
+				_activity.getResources().getDisplayMetrics().widthPixels * 2);
+		final int requestedHeight = Math.max(1,
+				_activity.getResources().getDisplayMetrics().heightPixels * 2);
+		try {
+			imageExecutor.execute(new Runnable() {
+			@Override
+			public void run() {
+				Bitmap bitmap = null;
+				try {
+					File imageFile = new File(fileName);
+					if (!imageFile.isFile()) {
+						utils.decompressImageFile(currentComic, fileName, null);
+					}
+					imageFile = new File(fileName);
+					if (imageFile.isFile()) {
+						bitmap = Utils.decodeSampledBitmapFromFile(
+								imageFile.getAbsolutePath(), requestedWidth,
+								requestedHeight);
+					}
+				} catch (RuntimeException ignored) {
+				}
+
+				final Bitmap loadedBitmap = bitmap;
+				mainHandler.post(new Runnable() {
+					@Override
+					public void run() {
+						if (!closed
+								&& fileName.equals(
+										imageView.getCurrentImagePath())) {
+							imageView.setImageBitmap(loadedBitmap);
+						} else if (loadedBitmap != null) {
+							loadedBitmap.recycle();
+						}
+					}
+				});
+			}
+			});
+		} catch (RejectedExecutionException ignored) {
+		}
+	}
+
+	public void close() {
+		closed = true;
+		imageExecutor.shutdownNow();
+		mainHandler.removeCallbacksAndMessages(null);
 	}
 
 	public TouchImageView getTouchImageView() {
@@ -112,6 +156,13 @@ public class FullScreenImageAdapter extends PagerAdapter {
 
 	@Override
 	public void destroyItem(ViewGroup container, int position, Object object) {
+		View view = (View) object;
+		TouchImageView imageView =
+				(TouchImageView) view.findViewById(R.id.imgDisplay);
+		if (imageView != null) {
+			imageView.setImageDrawable(null);
+			imageView.setCurrentImagePath("");
+		}
 		((ViewPager) container).removeView((LinearLayout) object);
 
 	}

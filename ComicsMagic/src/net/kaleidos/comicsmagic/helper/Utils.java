@@ -1,16 +1,20 @@
 package net.kaleidos.comicsmagic.helper;
 
 import java.io.File;
-import java.io.FileWriter;
+import java.io.ByteArrayOutputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 import net.kaleidos.comicsmagic.R;
 import net.kaleidos.comicsmagic.helper.extractor.RarExtractor;
@@ -27,71 +31,28 @@ import android.view.Display;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.WindowManager;
+import androidx.documentfile.provider.DocumentFile;
 
 public class Utils {
+	private static final Object ARCHIVE_CACHE_LOCK = new Object();
+	private static final Map<String, Integer> PINNED_ARCHIVES =
+			new HashMap<String, Integer>();
+
 	private final Context _context;
 	private String currentFile;
 	private ArrayList<String> fileNames;
 
 	// constructor
 	public Utils(Context context) {
-		this._context = context;
-	}
-
-	// Reading file paths from SDCard
-	public ArrayList<File> getFiles(File directory) {
-		ArrayList<File> files = new ArrayList<File>();
-
-		// getting list of file paths
-		File[] listFiles = directory.listFiles();
-
-		// Check for count
-		if (listFiles.length > 0) {
-
-			Arrays.sort(listFiles, new Comparator<File>() {
-				@Override
-				public int compare(File f1, File f2) {
-					// First folders
-					if (f1.isDirectory() && !f2.isDirectory()) {
-						return -1;
-					}
-					if (!f1.isDirectory() && f2.isDirectory()) {
-						return 1;
-					}
-
-					return f1.getName().compareToIgnoreCase(f2.getName());
-				}
-			});
-
-			// loop through all files
-			for (int i = 0; i < listFiles.length; i++) {
-
-				// get file path
-				String filePath = listFiles[i].getAbsolutePath();
-
-				// check for supported file extension
-				if (listFiles[i].canRead()
-						&& ((isSupportedFile(filePath, AppConstant.COMIC_EXTN)) || listFiles[i]
-								.isDirectory())) {
-					// Add image path to array list
-					files.add(listFiles[i]);
-				}
-			}
-		}
-
-		// Add "go back" on first position
-		if (directory.getParent() != null) {
-			files.add(0, new File(directory.getParent()));
-		} else {
-			files.add(0, directory);
-		}
-
-		return files;
+		this._context = context.getApplicationContext();
 	}
 
 	// Check supported file extensions
 	public static boolean isSupportedFile(String filePath,
 			List<String> validExtensions) {
+		if (filePath == null) {
+			return false;
+		}
 		String ext = filePath.substring((filePath.lastIndexOf(".") + 1),
 				filePath.length());
 
@@ -128,8 +89,253 @@ public class Utils {
 
 	}
 
+	/**
+	 * Copies a user-selected document into the app cache so the existing ZIP
+	 * and RAR readers can use seekable files without broad storage access.
+	 */
+	public File getLocalArchiveFile(DocumentFile document) throws IOException {
+		return getLocalArchiveFile(document, false);
+	}
+
+	public File getLocalArchiveFile(DocumentFile document, boolean pin)
+			throws IOException {
+		if (document == null || document.isDirectory()) {
+			throw new IOException("The selected document is not a file");
+		}
+
+		String name = document.getName();
+		String extension = "cbz";
+		if (name != null && name.lastIndexOf('.') >= 0) {
+			extension = name.substring(name.lastIndexOf('.') + 1)
+					.toLowerCase(Locale.US);
+		}
+		if (!AppConstant.COMIC_EXTN.contains(extension)) {
+			throw new IOException("Unsupported comic archive");
+		}
+
+		long length = document.length();
+		long modified = document.lastModified();
+		String cacheKey = archiveCacheKey(document, length, modified);
+		boolean metadataKnown = length > 0 || modified > 0;
+		synchronized (ARCHIVE_CACHE_LOCK) {
+			return getLocalArchiveFileLocked(document, extension, cacheKey,
+					length, metadataKnown, pin);
+		}
+	}
+
+	private File getLocalArchiveFileLocked(DocumentFile document,
+			String extension, String cacheKey, long length,
+			boolean metadataKnown, boolean pin) throws IOException {
+		File archiveDir = new File(_context.getCacheDir(), "source-archives");
+		if (!archiveDir.exists() && !archiveDir.mkdirs()) {
+			throw new IOException("Could not create archive cache");
+		}
+
+		File archive = new File(archiveDir, cacheKey + "." + extension);
+		String archivePath = archive.getAbsolutePath();
+		boolean alreadyPinned = PINNED_ARCHIVES.containsKey(archivePath);
+		if (archive.isFile() && archive.length() > 0
+				&& (alreadyPinned || (metadataKnown
+						&& (length <= 0 || archive.length() == length)))) {
+			if (pin) {
+				pinArchivePath(archivePath);
+			}
+			archive.setLastModified(System.currentTimeMillis());
+			trimSourceArchiveCache(archiveDir, archive);
+			return archive;
+		}
+
+		File temporary = new File(archiveDir, cacheKey + ".tmp");
+		InputStream input = _context.getContentResolver().openInputStream(
+				document.getUri());
+		if (input == null) {
+			throw new IOException("Could not open the selected comic");
+		}
+		boolean copied = false;
+		try {
+			OutputStream output = new FileOutputStream(temporary);
+			try {
+				byte[] buffer = new byte[8192];
+				int count;
+				while ((count = input.read(buffer)) != -1) {
+					output.write(buffer, 0, count);
+				}
+				output.flush();
+				copied = true;
+			} finally {
+				output.close();
+			}
+		} finally {
+			input.close();
+			if (!copied) {
+				temporary.delete();
+			}
+		}
+
+		if (archive.exists() && !archive.delete()) {
+			temporary.delete();
+			throw new IOException("Could not replace cached comic");
+		}
+		if (!temporary.renameTo(archive)) {
+			temporary.delete();
+			throw new IOException("Could not cache the selected comic");
+		}
+		if (pin) {
+			pinArchivePath(archivePath);
+		}
+		trimSourceArchiveCache(archiveDir, archive);
+		return archive;
+	}
+
+	public static void unpinArchive(File archive) {
+		if (archive == null) {
+			return;
+		}
+		synchronized (ARCHIVE_CACHE_LOCK) {
+			String path = archive.getAbsolutePath();
+			Integer count = PINNED_ARCHIVES.get(path);
+			if (count != null) {
+				if (count <= 1) {
+					PINNED_ARCHIVES.remove(path);
+				} else {
+					PINNED_ARCHIVES.put(path, count - 1);
+				}
+			}
+		}
+	}
+
+	private static void pinArchivePath(String path) {
+		Integer count = PINNED_ARCHIVES.get(path);
+		PINNED_ARCHIVES.put(path, count == null ? 1 : count + 1);
+	}
+
+	private static void deleteArchiveIfUnpinned(File archive) {
+		synchronized (ARCHIVE_CACHE_LOCK) {
+			if (!PINNED_ARCHIVES.containsKey(archive.getAbsolutePath())) {
+				archive.delete();
+			}
+		}
+	}
+
+	private static void trimSourceArchiveCache(File archiveDir, File keep) {
+		File[] archives = archiveDir.listFiles();
+		if (archives == null) {
+			return;
+		}
+		Arrays.sort(archives, new Comparator<File>() {
+			@Override
+			public int compare(File first, File second) {
+				return Long.compare(first.lastModified(), second.lastModified());
+			}
+		});
+
+		long totalBytes = 0;
+		int archiveCount = 0;
+		for (File file : archives) {
+			if (file.isFile() && !file.getName().endsWith(".tmp")) {
+				totalBytes += file.length();
+				archiveCount++;
+			}
+		}
+		for (File file : archives) {
+			if (totalBytes <= 512L * 1024L * 1024L && archiveCount <= 3) {
+				break;
+			}
+			if (file.equals(keep) || !file.isFile()
+					|| file.getName().endsWith(".tmp")
+					|| PINNED_ARCHIVES.containsKey(file.getAbsolutePath())) {
+				continue;
+			}
+			long fileLength = file.length();
+			if (file.delete()) {
+				totalBytes -= fileLength;
+				archiveCount--;
+			}
+		}
+	}
+
+	public File getFirstImageFile(DocumentFile document) {
+		File archive = null;
+		try {
+			if (document == null || document.getName() == null) {
+				return null;
+			}
+			long length = document.length();
+			long modified = document.lastModified();
+			String cacheKey = archiveCacheKey(document, length, modified);
+			boolean metadataKnown = length > 0 || modified > 0;
+			File thumbnailDir = new File(_context.getCacheDir(), "thumbnail");
+			if (!thumbnailDir.exists() && !thumbnailDir.mkdirs()) {
+				return null;
+			}
+			File thumbnail = new File(thumbnailDir, cacheKey + ".jpg");
+			if (metadataKnown && thumbnail.isFile() && thumbnail.length() > 0) {
+				return thumbnail;
+			}
+			if (!metadataKnown && thumbnail.exists()) {
+				thumbnail.delete();
+			}
+
+			archive = getLocalArchiveFile(document, true);
+			if (Utils.isSupportedFile(document.getName(),
+					AppConstant.COMIC_EXTN_ZIP)) {
+				return ZipExtractor.getFirstImageFile(archive, _context,
+						cacheKey);
+			} else if (Utils.isSupportedFile(document.getName(),
+					AppConstant.COMIC_EXTN_RAR)) {
+				return RarExtractor.getFirstImageFile(archive, _context,
+						cacheKey);
+			}
+			return null;
+		} catch (Exception e) {
+			return null;
+		} finally {
+			// Previews are cached separately, so don't retain a full comic
+			// archive for every item rendered in the folder grid.
+			if (archive != null) {
+				unpinArchive(archive);
+				deleteArchiveIfUnpinned(archive);
+			}
+		}
+	}
+
+	private static String archiveCacheKey(DocumentFile document, long length,
+			long modified) {
+		return Utils.md5(document.getUri().toString() + ":" + length + ":"
+				+ modified);
+	}
+
+	public static Bitmap decodeSampledBitmapFromFile(String filePath,
+			int requestedWidth, int requestedHeight) {
+		BitmapFactory.Options bounds = new BitmapFactory.Options();
+		bounds.inJustDecodeBounds = true;
+		BitmapFactory.decodeFile(filePath, bounds);
+		if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+			return null;
+		}
+
+		BitmapFactory.Options options = new BitmapFactory.Options();
+		options.inSampleSize = calculateInSampleSize(bounds, requestedWidth,
+				requestedHeight);
+		options.inPreferredConfig = Bitmap.Config.ARGB_8888;
+		return BitmapFactory.decodeFile(filePath, options);
+	}
+
+	private static int calculateInSampleSize(BitmapFactory.Options bounds,
+			int requestedWidth, int requestedHeight) {
+		int sampleSize = 1;
+		if (requestedWidth <= 0 || requestedHeight <= 0) {
+			return sampleSize;
+		}
+		while (bounds.outWidth / (sampleSize * 2) >= requestedWidth
+				|| bounds.outHeight / (sampleSize * 2) >= requestedHeight) {
+			sampleSize *= 2;
+		}
+		return sampleSize;
+	}
+
 	public ArrayList<String> getAllImagesNamesFromFile(String fileName) {
-		if (currentFile == fileName) {
+		if (fileName.equals(currentFile)) {
 			return fileNames;
 		}
 
@@ -263,31 +469,26 @@ public class Utils {
 
 	public static Bitmap readBitmapFromStream(InputStream in)
 			throws IOException {
-		// Read the file to memory
-		byte[] byteArr = new byte[0];
-		byte[] buffer = new byte[1024];
-		int len;
-		int count = 0;
-
-		while ((len = in.read(buffer)) > -1) {
-			if (len != 0) {
-				if (count + len > byteArr.length) {
-					byte[] newbuf = new byte[(count + len) * 2];
-					System.arraycopy(byteArr, 0, newbuf, 0, count);
-					byteArr = newbuf;
-				}
-
-				System.arraycopy(buffer, 0, byteArr, count, len);
-				count += len;
-			}
+		ByteArrayOutputStream output = new ByteArrayOutputStream();
+		byte[] buffer = new byte[8192];
+		int count;
+		while ((count = in.read(buffer)) != -1) {
+			output.write(buffer, 0, count);
 		}
+		byte[] compressedImage = output.toByteArray();
 
-		final BitmapFactory.Options options = new BitmapFactory.Options();
-		options.inPurgeable = true;
-		// options.inSampleSize = 8;
-		options.inInputShareable = true;
-
-		return BitmapFactory.decodeByteArray(byteArr, 0, count, options);
+		BitmapFactory.Options bounds = new BitmapFactory.Options();
+		bounds.inJustDecodeBounds = true;
+		BitmapFactory.decodeByteArray(compressedImage, 0, compressedImage.length,
+				bounds);
+		if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+			return null;
+		}
+		BitmapFactory.Options options = new BitmapFactory.Options();
+		options.inSampleSize = calculateInSampleSize(bounds, 284, 400);
+		options.inPreferredConfig = Bitmap.Config.ARGB_8888;
+		return BitmapFactory.decodeByteArray(compressedImage, 0,
+				compressedImage.length, options);
 	}
 
 	public static Bitmap readBitmapFromAsset(Context context, String strName) {
@@ -338,36 +539,19 @@ public class Utils {
 		int fitStyle = -1;
 		item.setChecked(true);
 		// Handle item selection
-		switch (item.getItemId()) {
-		case R.id.fit_width:
+		int itemId = item.getItemId();
+		if (itemId == R.id.fit_width) {
 			fitStyle = AppConstant.FIT_WIDTH;
-			break;
-		case R.id.fit_height:
+		} else if (itemId == R.id.fit_height) {
 			fitStyle = AppConstant.FIT_HEIGHT;
-			break;
-		case R.id.fit_image:
+		} else if (itemId == R.id.fit_image) {
 			fitStyle = AppConstant.FIT_IMAGE;
-			break;
-		case R.id.fit_magic:
+		} else if (itemId == R.id.fit_magic) {
 			fitStyle = AppConstant.FIT_MAGIC;
 		}
 		editPreferences.putInt("fitStyle", fitStyle);
 		editPreferences.commit();
 		return fitStyle;
-	}
-
-	public static void logToFile(String str) {
-		File f = new File(android.os.Environment.getExternalStorageDirectory()
-				.getAbsolutePath() + "/Download/log.txt");
-		try {
-			if (!f.exists()) {
-				f.createNewFile();
-			}
-			FileWriter fw = new FileWriter(f, true);
-			fw.append(str + "\n");
-			fw.close();
-		} catch (Exception e) {
-		}
 	}
 
 	public static String absolutePathToString(String absolutePath) {

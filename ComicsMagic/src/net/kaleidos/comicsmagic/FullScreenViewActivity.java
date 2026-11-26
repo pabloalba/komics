@@ -1,7 +1,9 @@
 package net.kaleidos.comicsmagic;
 
+import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -16,15 +18,17 @@ import net.kaleidos.comicsmagic.listener.LoadImageListener;
 import net.kaleidos.comicsmagic.scenes.Scene;
 import android.app.Activity;
 import android.app.Dialog;
+import android.app.ProgressDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Point;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
-import android.os.AsyncTask;
+import androidx.core.content.ContextCompat;
 import android.os.Bundle;
 import android.os.Handler;
-import android.support.v4.view.ViewPager.OnPageChangeListener;
+import android.os.Looper;
+import androidx.viewpager.widget.ViewPager.OnPageChangeListener;
 import android.view.Display;
 import android.view.KeyEvent;
 import android.view.Menu;
@@ -37,6 +41,7 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.NumberPicker;
+import android.widget.Toast;
 
 public class FullScreenViewActivity extends Activity implements
 		LoadImageListener {
@@ -44,6 +49,7 @@ public class FullScreenViewActivity extends Activity implements
 	private Utils utils;
 	private FullScreenImageAdapter adapter;
 	private ImageViewPager viewPager;
+	private ProgressDialog progressDialog;
 	SharedPreferences preferences;
 	SharedPreferences.Editor editPreferences;
 	float quarterX;
@@ -70,6 +76,9 @@ public class FullScreenViewActivity extends Activity implements
 
 	private final ScheduledExecutorService scheduler = Executors
 			.newScheduledThreadPool(1);
+	private final ExecutorService indexExecutor =
+			Executors.newSingleThreadExecutor();
+	private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
 	@Override
 	protected void onCreate(Bundle savedInstanceState) {
@@ -88,18 +97,12 @@ public class FullScreenViewActivity extends Activity implements
 		currentComic = intent.getStringExtra("fileName");
 		md5Name = intent.getStringExtra("md5Name");
 		pageNumberName = "pageNumber_" + md5Name;
-		int number = preferences.getInt(pageNumberName, 0);
-
-		fileNames = utils.getAllImagesNamesFromFile(currentComic);
-		regenerateAdapterPage(number);
+		final int savedPage = preferences.getInt(pageNumberName, 0);
+		fileNames = new ArrayList<String>();
 		Point size = utils.getScreenSize();
 		quarterX = size.x / 4;
 
-		checkMagicMode();
-
-		getActionBar().setTitle(
-				getResources().getString(R.string.app_name) + " ("
-						+ (number + 1) + " / " + fileNames.size() + ")");
+		getActionBar().setTitle(R.string.app_name);
 
 		viewPager.setOnPageChangeListener(new OnPageChangeListener() {
 			@Override
@@ -116,10 +119,7 @@ public class FullScreenViewActivity extends Activity implements
 				editPreferences.putInt(pageNumberName, position);
 				editPreferences.commit();
 				checkLastPage(position);
-				getActionBar().setTitle(
-						getResources().getString(R.string.app_name) + " ("
-								+ (viewPager.getCurrentItem() + 1) + " / "
-								+ fileNames.size() + ")");
+				updatePageTitle(viewPager.getCurrentItem());
 
 				if (fitStyle == AppConstant.FIT_MAGIC) {
 					checkMagicMode();
@@ -127,14 +127,61 @@ public class FullScreenViewActivity extends Activity implements
 
 			}
 		});
-		if (!preferences.getBoolean("coachShowed", false)) {
-			onCoachMark();
-			editPreferences.putBoolean("coachShowed", true);
-			editPreferences.commit();
+		loadComicPages(savedPage);
+
+	}
+
+	private void loadComicPages(final int savedPage) {
+		progressDialog = ProgressDialog.show(this, "",
+				getString(R.string.loading_comic), true);
+		indexExecutor.execute(new Runnable() {
+			@Override
+			public void run() {
+				final ArrayList<String> pages =
+						utils.getAllImagesNamesFromFile(currentComic);
+				mainHandler.post(new Runnable() {
+					@Override
+					public void run() {
+						if (isFinishing() || isDestroyed()) {
+							dismissProgress();
+							return;
+						}
+						dismissProgress();
+						fileNames = pages;
+						if (fileNames.isEmpty()) {
+							Toast.makeText(FullScreenViewActivity.this,
+									R.string.no_comic_pages,
+									Toast.LENGTH_LONG).show();
+							return;
+						}
+
+						int page = Math.max(0, Math.min(savedPage,
+								fileNames.size() - 1));
+						regenerateAdapterPage(page);
+						updatePageTitle(page);
+						checkMagicMode();
+						if (!preferences.getBoolean("coachShowed", false)) {
+							onCoachMark();
+							editPreferences.putBoolean("coachShowed", true);
+							editPreferences.apply();
+						}
+					}
+				});
+			}
+		});
+	}
+
+	private void updatePageTitle(int page) {
+		getActionBar().setTitle(
+				getResources().getString(R.string.app_name) + " ("
+						+ (page + 1) + " / " + fileNames.size() + ")");
+	}
+
+	private void dismissProgress() {
+		if (progressDialog != null && progressDialog.isShowing()) {
+			progressDialog.dismiss();
 		}
-
-		new UncompressComic().execute();
-
+		progressDialog = null;
 	}
 
 	public void onCoachMark() {
@@ -149,8 +196,8 @@ public class FullScreenViewActivity extends Activity implements
 		};
 
 		dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
-		dialog.getWindow().setBackgroundDrawable(
-				new ColorDrawable(R.color.semitransparentblack));
+		dialog.getWindow().setBackgroundDrawable(new ColorDrawable(
+				ContextCompat.getColor(this, R.color.semitransparentblack)));
 		if (fitStyle == AppConstant.FIT_MAGIC) {
 			dialog.setContentView(R.layout.coach_mark_magic);
 		} else {
@@ -168,6 +215,9 @@ public class FullScreenViewActivity extends Activity implements
 	}
 
 	private void checkMagicMode() {
+		if (isFinishing() || isDestroyed()) {
+			return;
+		}
 		if (fitStyle == AppConstant.FIT_MAGIC) {
 			if ((getTouchImageView() != null)
 					&& (getTouchImageView().getMatchViewWidth() > 0)) {
@@ -263,6 +313,9 @@ public class FullScreenViewActivity extends Activity implements
 	}
 
 	private void regenerateAdapterPage(int number) {
+		if (adapter != null) {
+			adapter.close();
+		}
 		adapter = new FullScreenImageAdapter(FullScreenViewActivity.this,
 				currentComic, fileNames, fitStyle, getTouchListener());
 
@@ -307,6 +360,9 @@ public class FullScreenViewActivity extends Activity implements
 	}
 
 	private void moveToCurrentScene() {
+		if (isFinishing() || isDestroyed() || scenes.isEmpty()) {
+			return;
+		}
 		if ((getTouchImageView() != null)
 				&& (getTouchImageView().getMatchViewWidth() > 0)) {
 			getTouchImageView().zoomToPoint(scenes.get(currentScene).getX(),
@@ -339,6 +395,9 @@ public class FullScreenViewActivity extends Activity implements
 	}
 
 	public void showSelectPageDialog() {
+		if (fileNames == null || fileNames.isEmpty()) {
+			return;
+		}
 		final Dialog d = new Dialog(FullScreenViewActivity.this,
 				android.R.style.Theme_Holo_Dialog_NoActionBar);
 		d.setTitle("NumberPicker");
@@ -454,20 +513,6 @@ public class FullScreenViewActivity extends Activity implements
 		return super.onKeyUp(keyCode, event);
 	}
 
-	private class UncompressComic extends AsyncTask<Object, Object, Object> {
-		@Override
-		protected Object doInBackground(Object... params) {
-			/*
-			 * HashSet<String> set = new HashSet<String>(); for (int i = 5; i <
-			 * fileNames.size(); i++) { set.add(fileNames.get(i)); }
-			 * 
-			 * utils.decompressImagesFile(currentComic, set,
-			 * FullScreenViewActivity.this);
-			 */
-			return null;
-		}
-	}
-
 	@Override
 	public void onLoadImage(String fileName) {
 		// If we was showing an image not uncompresed
@@ -476,6 +521,22 @@ public class FullScreenViewActivity extends Activity implements
 			// Reload current image by regenerating adapter
 			mHandler.post(regenerateAdapterPageRunnable);
 		}
+	}
+
+	@Override
+	protected void onDestroy() {
+		scheduler.shutdownNow();
+		indexExecutor.shutdownNow();
+		dismissProgress();
+		mHandler.removeCallbacksAndMessages(null);
+		if (adapter != null) {
+			adapter.close();
+		}
+		if (!isChangingConfigurations()) {
+			Utils.unpinArchive(
+					currentComic == null ? null : new File(currentComic));
+		}
+		super.onDestroy();
 	}
 
 }
